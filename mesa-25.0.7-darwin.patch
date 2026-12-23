@@ -1,0 +1,664 @@
+diff --git a/meson.build b/meson.build
+index 095aec5..da4117a 100644
+--- a/meson.build
++++ b/meson.build
+@@ -1716,7 +1716,15 @@ else
+   # dependencies (such as vk-runtime) linking to it
+   dep_libdrm = null_dep
+ endif
+-if dep_libdrm.found()
++if host_machine.system() == 'darwin' and with_gallium_freedreno
++  # No DRM on this system: freedreno's requests go to the kernel's driver through a stand-in
++  # for libdrm (src/darwin-drm, put there by Darwin on redwood's tools/mk-mesa.sh; its one
++  # source file is built with freedreno's drm layer, src/freedreno/drm).
++  dep_libdrm = declare_dependency(
++    include_directories : include_directories('src/darwin-drm'),
++    link_args : ['-framework', 'IOKit', '-framework', 'CoreFoundation', '-framework', 'IOSurface'],
++  )
++elif dep_libdrm.found()
+   pre_args += '-DHAVE_LIBDRM'
+   if with_dri_platform == 'drm' and with_dri
+     with_gallium_drisw_kms = true
+diff --git a/src/freedreno/drm/freedreno_bo.c b/src/freedreno/drm/freedreno_bo.c
+index 1f99f36..f04689f 100644
+--- a/src/freedreno/drm/freedreno_bo.c
++++ b/src/freedreno/drm/freedreno_bo.c
+@@ -473,8 +473,14 @@ fd_bo_fini_common(struct fd_bo *bo)
+ 
+    fd_bo_fini_fences(bo);
+ 
+-   if (bo->map)
++   if (bo->map) {
++#ifdef __APPLE__
++      /* Bergamota: BO maps are IOConnectMapMemory64 mappings (libdrm stand-in) */
++      darwin_drm_unmap(bo->dev->fd, bo->handle, bo->map);
++#else
+       os_munmap(bo->map, bo->size);
++#endif
++   }
+ 
+    if (handle) {
+       simple_mtx_lock(&table_lock);
+@@ -618,8 +624,13 @@ fd_bo_map_os_mmap(struct fd_bo *bo)
+    if (ret) {
+       return NULL;
+    }
++#ifdef __APPLE__
++   /* Bergamota: offset = BO handle; mapped through IOConnectMapMemory64 by the libdrm stand-in */
++   return darwin_drm_map(bo->dev->fd, bo->handle, bo->size);
++#else
+    return os_mmap(0, bo->size, PROT_READ | PROT_WRITE, MAP_SHARED,
+                   bo->dev->fd, offset);
++#endif
+ }
+ 
+ /* For internal use only, does not check FD_BO_NOMAP: */
+diff --git a/src/freedreno/drm/freedreno_ringbuffer_sp.c b/src/freedreno/drm/freedreno_ringbuffer_sp.c
+index 1b9a10a..1be9e48 100644
+--- a/src/freedreno/drm/freedreno_ringbuffer_sp.c
++++ b/src/freedreno/drm/freedreno_ringbuffer_sp.c
+@@ -366,8 +366,17 @@ fd_submit_sp_flush(struct fd_submit *submit, int in_fence_fd, bool use_fence_fd)
+    /* The rule about skipping submit merging with shared buffers is only
+     * needed for implicit-sync.
+     */
++#ifdef __APPLE__
++   /* A shared buffer is an IOSurface here, and whoever shows it (the display's driver) waits for
++    * the submission that draws it. Held back to be merged with the next frame's, which waits in
++    * the kernel for the surface on the panel to be free, neither went on: 30 ms a frame, until
++    * the kernel's wait gave up. A flush with a fence waited for no time at all does not get as
++    * far as this device's deferred submits (fence_flush()), so they are not deferred.
++    */
++#else
+    if (pipe->no_implicit_sync)
+       has_shared = false;
++#endif
+ 
+    assert(fd_fence_before(pipe->last_enqueue_fence, submit->fence));
+    pipe->last_enqueue_fence = submit->fence;
+diff --git a/src/freedreno/drm/meson.build b/src/freedreno/drm/meson.build
+index ffaf6c9..6bedb8c 100644
+--- a/src/freedreno/drm/meson.build
++++ b/src/freedreno/drm/meson.build
+@@ -45,6 +45,9 @@ libfreedreno_drm_msm_files = files(
+   'msm/msm_ringbuffer_sp.c',
+ )
+ libfreedreno_drm_files += libfreedreno_drm_msm_files
++if host_machine.system() == 'darwin'
++  libfreedreno_drm_files += files('../../darwin-drm/darwin_drm.c')
++endif
+ 
+ libfreedreno_drm_virtio_files = files(
+   'virtio/virtio_bo.c',
+@@ -72,8 +75,7 @@ libfreedreno_drm = static_library(
+   c_args : [no_override_init_args, libfreedreno_drm_flags],
+   gnu_symbol_visibility : 'hidden',
+   dependencies : libfreedreno_drm_deps,
+-  # TODO
+-  link_with : [libvdrm],
++  link_with : freedreno_kmds.contains('virtio') ? [libvdrm] : [],
+   build_by_default : false,
+ )
+ 
+diff --git a/src/freedreno/drm/msm/msm_priv.h b/src/freedreno/drm/msm/msm_priv.h
+index 2308aae..21b920d 100644
+--- a/src/freedreno/drm/msm/msm_priv.h
++++ b/src/freedreno/drm/msm/msm_priv.h
+@@ -176,7 +176,16 @@ get_abs_timeout(struct drm_msm_timespec *tv, uint64_t ns)
+    if (ns == OS_TIMEOUT_INFINITE)
+       ns = 3600ULL * NSEC_PER_SEC; /* 1 hour timeout is almost infinite */
+ 
++#ifdef __APPLE__
++   /* The kernel's driver goes by the clock that runs on while the machine sleeps,
++    * mach_continuous_time(), which is this one. CLOCK_MONOTONIC is another on Darwin: the
++    * date less the date the system says it was started at. Where the two are not the
++    * same, a time made of the one is long past by the other, and nothing is waited for.
++    */
++   clock_gettime(CLOCK_MONOTONIC_RAW, &t);
++#else
+    clock_gettime(CLOCK_MONOTONIC, &t);
++#endif
+    tv->tv_sec = t.tv_sec + ns / NSEC_PER_SEC;
+    tv->tv_nsec = t.tv_nsec + ns % NSEC_PER_SEC;
+    if (tv->tv_nsec >= NSEC_PER_SEC) { /* handle nsec overflow */
+diff --git a/src/freedreno/ir3/ir3_disk_cache.c b/src/freedreno/ir3/ir3_disk_cache.c
+index 1d35b43..59a7120 100644
+--- a/src/freedreno/ir3/ir3_disk_cache.c
++++ b/src/freedreno/ir3/ir3_disk_cache.c
+@@ -3,6 +3,10 @@
+  * SPDX-License-Identifier: MIT
+  */
+ 
++#ifdef __APPLE__
++#include <dlfcn.h>
++#include <mach-o/loader.h>
++#endif
+ #include "nir_serialize.h"
+ 
+ #include "ir3_compiler.h"
+@@ -34,6 +38,28 @@ ir3_disk_cache_init(struct ir3_compiler *compiler)
+       return;
+ 
+    const char *renderer = fd_dev_name(compiler->dev_id);
++   char timestamp[41];
++#ifdef __APPLE__
++   /* Bergamota: no ELF build-id on Mach-O. The cache key is the LC_UUID of the image holding this code (changes with every
++    * build of libOSMesa), so a new Mesa never reads shaders compiled by an old one. */
++   {
++      Dl_info info;
++      const uint8_t *uuid = NULL;
++      if (dladdr((const void *)ir3_disk_cache_init, &info) && info.dli_fbase) {
++         const struct mach_header_64 *mh = info.dli_fbase;
++         const struct load_command *lc = (const struct load_command *)(mh + 1);
++         for (uint32_t i = 0; i < mh->ncmds; i++) {
++            if (lc->cmd == LC_UUID) { uuid = ((const struct uuid_command *)lc)->uuid; break; }
++            lc = (const struct load_command *)((const char *)lc + lc->cmdsize);
++         }
++      }
++      if (!uuid)
++         return;
++      uint8_t sha1[20];
++      _mesa_sha1_compute(uuid, 16, sha1);
++      _mesa_sha1_format(timestamp, sha1);
++   }
++#else
+    const struct build_id_note *note =
+       build_id_find_nhdr_for_addr(ir3_disk_cache_init);
+    assert(note && build_id_length(note) == 20); /* sha1 */
+@@ -41,8 +67,8 @@ ir3_disk_cache_init(struct ir3_compiler *compiler)
+    const uint8_t *id_sha1 = build_id_data(note);
+    assert(id_sha1);
+ 
+-   char timestamp[41];
+    _mesa_sha1_format(timestamp, id_sha1);
++#endif
+ 
+    uint64_t driver_flags = ir3_shader_debug_hash_key();
+    compiler->disk_cache = disk_cache_create(renderer, timestamp, driver_flags);
+diff --git a/src/freedreno/meson.build b/src/freedreno/meson.build
+index 29e1bc4..29e780d 100644
+--- a/src/freedreno/meson.build
++++ b/src/freedreno/meson.build
+@@ -22,7 +22,7 @@ subdir('ir2')
+ subdir('ir3')
+ subdir('fdl')
+ 
+-if system_has_kms_drm
++if system_has_kms_drm or host_machine.system() == 'darwin'
+   subdir('drm')
+ endif
+ 
+diff --git a/src/gallium/drivers/freedreno/a6xx/fd6_draw.cc b/src/gallium/drivers/freedreno/a6xx/fd6_draw.cc
+index ff0d887..409e5a9 100644
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_draw.cc
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_draw.cc
+@@ -445,6 +445,21 @@ draw_vbos(struct fd_context *ctx, const struct pipe_draw_info *info,
+        DRAW == DRAW_INDIRECT_OP_INDIRECT_COUNT)
+       ctx->batch->barrier |= FD6_WAIT_FOR_ME;
+ 
++   /* Darwin on darwin: a draw that reads the framebuffer reads it through
++    * UCHE.  Among primitives drawn with FLUSH_PER_OVERLAP the hardware sees
++    * to it that they read what the ones before them wrote, but it knows
++    * nothing of what was drawn before that mode was on: the first triangle
++    * to read the framebuffer after a draw that did not, read (with GMEM)
++    * pixels of another tile.  Seen on a642l with CoreAnimation, which draws
++    * a label's shadow that way over icons drawn the ordinary way: the first
++    * triangle of each such quad was wrong, the second right.  A CCU colour
++    * flush before the draw mends it, and so does a UCHE invalidate alone;
++    * the first such draw gets both, as a framebuffer barrier would give.
++    */
++   if (unlikely(emit.fs->fb_read) && !ctx->batch->prev_draw_read_fb)
++      ctx->batch->barrier |= FD6_FLUSH_CCU_COLOR | FD6_INVALIDATE_CACHE;
++   ctx->batch->prev_draw_read_fb = emit.fs->fb_read;
++
+    if (ctx->batch->barrier)
+       fd6_barrier_flush<CHIP>(ctx->batch);
+ 
+diff --git a/src/gallium/drivers/freedreno/freedreno_batch.h b/src/gallium/drivers/freedreno/freedreno_batch.h
+index 48ff7a7..3dae7d3 100644
+--- a/src/gallium/drivers/freedreno/freedreno_batch.h
++++ b/src/gallium/drivers/freedreno/freedreno_batch.h
+@@ -136,6 +136,9 @@ struct fd_batch {
+    /* Driver specific barrier/flush flags: */
+    unsigned barrier;
+ 
++   /* The last draw emitted read the framebuffer (see fd6_draw.cc): */
++   bool prev_draw_read_fb;
++
+    /* A calculated "draw cost" value for the batch, which tries to
+     * estimate the bandwidth-per-sample of all the draws according
+     * to:
+diff --git a/src/gallium/drivers/freedreno/freedreno_screen.c b/src/gallium/drivers/freedreno/freedreno_screen.c
+index e41699a..bc326aa 100644
+--- a/src/gallium/drivers/freedreno/freedreno_screen.c
++++ b/src/gallium/drivers/freedreno/freedreno_screen.c
+@@ -25,7 +25,11 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include "drm-uapi/drm_fourcc.h"
++#ifdef __APPLE__
++#include <sys/sysctl.h>
++#else
+ #include <sys/sysinfo.h>
++#endif
+ 
+ #include "freedreno_fence.h"
+ #include "freedreno_perfetto.h"
+@@ -838,7 +842,7 @@ fd_screen_bo_from_handle(struct pipe_screen *pscreen,
+    if (whandle->type == WINSYS_HANDLE_TYPE_SHARED) {
+       bo = fd_bo_from_name(screen->dev, whandle->handle);
+    } else if (whandle->type == WINSYS_HANDLE_TYPE_KMS) {
+-      bo = fd_bo_from_handle(screen->dev, whandle->handle, 0);
++      bo = fd_bo_from_handle(screen->dev, whandle->handle, whandle->size);   /* Bergamota: size is known for IOSurface BOs */
+    } else if (whandle->type == WINSYS_HANDLE_TYPE_FD) {
+       bo = fd_bo_from_dmabuf(screen->dev, whandle->handle);
+    } else {
+@@ -1004,9 +1008,18 @@ fd_screen_create(int fd,
+    screen->driconf.dual_color_blend_by_location =
+          driQueryOptionb(config->options, "dual_color_blend_by_location");
+ 
++#ifdef __APPLE__
++   {
++      uint64_t memsize = 0;
++      size_t len = sizeof(memsize);
++      sysctlbyname("hw.memsize", &memsize, &len, NULL, 0);
++      screen->ram_size = memsize;
++   }
++#else
+    struct sysinfo si;
+    sysinfo(&si);
+    screen->ram_size = si.totalram;
++#endif
+ 
+    DBG("Pipe Info:");
+    DBG(" GPU-id:          %s", fd_dev_name(screen->dev_id));
+diff --git a/src/gallium/frontends/osmesa/osmesa.c b/src/gallium/frontends/osmesa/osmesa.c
+index 6d61677..b581f3c 100644
+--- a/src/gallium/frontends/osmesa/osmesa.c
++++ b/src/gallium/frontends/osmesa/osmesa.c
+@@ -59,11 +59,19 @@
+ #include "GL/osmesa.h"
+ 
+ #include <stdio.h>
++#include "util/os_time.h"
+ #include <c11/threads.h>
+ 
+ #include "state_tracker/st_context.h"
+ 
+ #include "glapi/glapi.h"  /* for OSMesaGetProcAddress below */
++#include "main/context.h"
++#include "main/fbobject.h"
++#include "main/texobj.h"
++#include "state_tracker/st_cb_flush.h"
++#include "state_tracker/st_cb_eglimage.h"
++#include "state_tracker/st_cb_texture.h"
++#include "main/teximage.h"
+ 
+ #include "pipe/p_context.h"
+ #include "pipe/p_screen.h"
+@@ -615,7 +623,8 @@ OSMesaCreateContextAttribs(const int *attribList, OSMesaContext sharelist)
+       case OSMESA_PROFILE:
+          profile = attribList[i+1];
+          if (profile != OSMESA_CORE_PROFILE &&
+-             profile != OSMESA_COMPAT_PROFILE)
++             profile != OSMESA_COMPAT_PROFILE &&
++             profile != 0x36 /* Bergamota: OpenGL ES profile */)
+             return NULL;
+          break;
+       case OSMESA_CONTEXT_MAJOR_VERSION:
+@@ -664,6 +673,8 @@ OSMesaCreateContextAttribs(const int *attribList, OSMesaContext sharelist)
+    memset(&attribs, 0, sizeof(attribs));
+    attribs.profile = (profile == OSMESA_CORE_PROFILE)
+       ? API_OPENGL_CORE : API_OPENGL_COMPAT;
++   if (profile == 0x36) /* Bergamota: GLES context (major 1 = ES1, else ES2/ES3) */
++      attribs.profile = (version_major == 1) ? API_OPENGLES : API_OPENGLES2;
+    attribs.major = version_major;
+    attribs.minor = version_minor;
+    attribs.flags = 0;  /* ST_CONTEXT_FLAG_x */
+@@ -1027,3 +1038,277 @@ OSMesaPostprocess(OSMesaContext osmesa, const char *filter,
+       debug_warning("Calling OSMesaPostprocess() after OSMesaMakeCurrent()\n");
+    }
+ }
++
++
++/* ---- Bergamota: GPU blit of a GL renderbuffer/texture into an IOSurface (targets/osmesa/bergamota_hw.c) ---- */
++extern struct pipe_resource *bergamota_hw_surface_resource(uint32_t surface_id, int opaque, unsigned *w, unsigned *h);
++extern void bergamota_hw_surface_sync(uint32_t surface_id);
++extern int bergamota_hw_active(void);
++extern struct pipe_resource *bergamota_hw_wrapped_resource(uint32_t surface_id, enum pipe_format fmt, unsigned w, unsigned h);
++extern void bergamota_hw_wrapped_sync(uint32_t surface_id);
++extern void bergamota_hw_surface_forget(uint32_t surface_id);
++int bergamota_hw_surface_alias(uint32_t surface_id, void **base, unsigned *bpr, unsigned *w, unsigned *h);
++void bergamota_hw_surface_alias_sync(uint32_t surface_id);
++
++GLAPI int GLAPIENTRY OSMesaBergamotaActive(void);
++GLAPI void GLAPIENTRY OSMesaBergamotaForgetSurface(uint32_t surface_id);
++GLAPI int GLAPIENTRY OSMesaBergamotaBlit(GLuint name, int is_texture, uint32_t surface_id, int flip, int opaque);
++GLAPI void GLAPIENTRY OSMesaBergamotaStats(double *out, int n);
++GLAPI int GLAPIENTRY OSMesaBergamotaAttachDirect(GLuint name, uint32_t surface_id);
++GLAPI void GLAPIENTRY OSMesaBergamotaDirectSync(uint32_t surface_id);
++GLAPI void GLAPIENTRY OSMesaBergamotaZeroTexture(void);
++GLAPI int GLAPIENTRY OSMesaBergamotaWrapTexture(GLuint name, uint32_t surface_id, int kind, unsigned w, unsigned h);
++GLAPI void GLAPIENTRY OSMesaBergamotaWrapSync(uint32_t surface_id);
++GLAPI int GLAPIENTRY OSMesaBergamotaSurfaceAlias(uint32_t surface_id, void **base, unsigned *bpr, unsigned *w, unsigned *h);
++GLAPI void GLAPIENTRY OSMesaBergamotaAliasSync(uint32_t surface_id);
++
++/* Frame pipeline statistics (EAGL_SHIM_DEBUG / BERGAMOTA_GPU_STATS set): cumulative milliseconds per phase of OSMesaBergamotaBlit.
++ * 0 blits, 1 render-wait (st_finish before the blit: GPU time of everything the client drew), 2 blit enqueue (CPU),
++ * 3 blit wait (st_finish after it: GPU time of the copy), 4 BO_SYNC (cache clean+invalidate), 5 surface lookup / first-use setup, 6 refused blits */
++static double g_bergamota_stats[8];
++static int
++bergamota_stats_on(void)
++{
++   static int v = -1;
++   if (v < 0)
++      v = getenv("EAGL_SHIM_DEBUG") != NULL || getenv("BERGAMOTA_GPU_STATS") != NULL;
++   return v;
++}
++static double
++bergamota_ms(void)
++{
++   return (double)os_time_get_nano() / 1e6;
++}
++
++GLAPI void GLAPIENTRY
++OSMesaBergamotaStats(double *out, int n)
++{
++   for (int i = 0; i < n && i < 8; i++)
++      out[i] = g_bergamota_stats[i];
++}
++
++/** 1 when the contexts run on the GPU (freedreno), 0 for softpipe. */
++GLAPI int GLAPIENTRY
++OSMesaBergamotaActive(void)
++{
++   return bergamota_hw_active();
++}
++
++GLAPI void GLAPIENTRY
++OSMesaBergamotaForgetSurface(uint32_t surface_id)
++{
++   bergamota_hw_surface_forget(surface_id);
++}
++
++/**
++ * Copy a renderbuffer (is_texture = 0) or level 0 of a texture of the current context into the memory of
++ * IOSurface `surface_id` with the GPU: no CPU readback. `flip` mirrors vertically (GL rows are bottom-up),
++ * `opaque` writes alpha = 1. Returns 1 on success, 0 when the caller must use the CPU path.
++ */
++GLAPI int GLAPIENTRY
++OSMesaBergamotaBlit(GLuint name, int is_texture, uint32_t surface_id, int flip, int opaque)
++{
++   OSMesaContext osmesa = OSMesaGetCurrentContext();
++   struct pipe_resource *src = NULL, *dst;
++   unsigned dw = 0, dh = 0;
++
++   if (!osmesa || !bergamota_hw_active())
++      return 0;
++   struct st_context *st = osmesa->st;
++   struct gl_context *ctx = st->ctx;
++   struct pipe_context *pipe = st->pipe;
++
++   const int stats = bergamota_stats_on();
++   double t0 = stats ? bergamota_ms() : 0, t1 = 0, t2 = 0, t3 = 0, t4 = 0, t5 = 0;
++   FLUSH_VERTICES(ctx, 0, 0);
++   if (stats) {
++      st_finish(st);   /* debug only: separates the GPU time of the client's drawing from the time of the copy */
++      t1 = bergamota_ms();
++   }
++   if (is_texture) {
++      struct gl_texture_object *t = _mesa_lookup_texture(ctx, name);
++      if (t)
++         src = t->pt;
++   } else {
++      struct gl_renderbuffer *rb = _mesa_lookup_renderbuffer(ctx, name);
++      if (rb)
++         src = rb->texture;
++   }
++   if (!src)
++      return 0;
++   if (stats)
++      t2 = bergamota_ms();
++   dst = bergamota_hw_surface_resource(surface_id, opaque, &dw, &dh);
++   if (!dst) {
++      if (stats)
++         g_bergamota_stats[6] += 1;
++      return 0;
++   }
++   if (stats)
++      t3 = bergamota_ms();
++
++   unsigned w = MIN2(src->width0, dw), h = MIN2(src->height0, dh);
++   struct pipe_blit_info b;
++   memset(&b, 0, sizeof(b));
++   b.src.resource = src;
++   b.src.level = 0;
++   b.src.format = src->format;
++   u_box_2d(0, 0, w, h, &b.src.box);
++   b.dst.resource = dst;
++   b.dst.level = 0;
++   b.dst.format = dst->format;
++   u_box_2d(0, flip ? (int)h : 0, w, flip ? -(int)h : (int)h, &b.dst.box);
++   b.mask = PIPE_MASK_RGBA;
++   b.filter = PIPE_TEX_FILTER_NEAREST;
++   pipe->blit(pipe, &b);
++   if (stats)
++      t4 = bergamota_ms();
++   st_finish(st);
++   if (stats)
++      t5 = bergamota_ms();
++   bergamota_hw_surface_sync(surface_id);
++   if (stats) {
++      double t6 = bergamota_ms();
++      g_bergamota_stats[0] += 1;
++      g_bergamota_stats[1] += t1 - t0;
++      g_bergamota_stats[2] += t4 - t3;
++      g_bergamota_stats[3] += t5 - t4;
++      g_bergamota_stats[4] += t6 - t5;
++      g_bergamota_stats[5] += t3 - t2;
++   }
++   return 1;
++}
++
++/**
++ * Zero-copy display buffer: make level 0 of texture `name` of the current context BE the memory of IOSurface `surface_id` (a linear BGRA kernel-allocated
++ * surface, via SURFACE_BO and resource_from_handle), like glEGLImageTargetTexture2DOES. CoreAnimation then renders into the surface directly: no blit,
++ * and the damage-only redraw keeps the pixels already in it. Wrapped (client-memory) surfaces are GPU read-only and are refused here (returns 0).
++ */
++GLAPI int GLAPIENTRY
++OSMesaBergamotaAttachDirect(GLuint name, uint32_t surface_id)
++{
++   OSMesaContext osmesa = OSMesaGetCurrentContext();
++   unsigned dw = 0, dh = 0;
++
++   if (!osmesa || !bergamota_hw_active())
++      return 0;
++   struct st_context *st = osmesa->st;
++   struct gl_context *ctx = st->ctx;
++   struct gl_texture_object *t = _mesa_lookup_texture(ctx, name);
++   const int dbg = getenv("EAGL_SHIM_DEBUG") != NULL;
++   if (!t || t->Target != GL_TEXTURE_2D) {
++      if (dbg) fprintf(stderr, "OSMesa/bergamota: direct attach of surface %u: texture %u missing or not 2D\n", surface_id, name);
++      return 0;
++   }
++   struct pipe_resource *res = bergamota_hw_surface_resource(surface_id, 0, &dw, &dh);
++   if (!res) {
++      if (dbg) fprintf(stderr, "OSMesa/bergamota: direct attach of surface %u: no writable GPU resource (refused: wrapped/read-only, bad geometry or SURFACE_BO failed)\n", surface_id);
++      return 0;
++   }
++   struct gl_texture_image *img = _mesa_get_tex_image(ctx, t, GL_TEXTURE_2D, 0);
++   if (!img) {
++      if (dbg) fprintf(stderr, "OSMesa/bergamota: direct attach of surface %u: texture %u has no level 0 image\n", surface_id, name);
++      return 0;
++   }
++   struct st_egl_image stimg;
++   memset(&stimg, 0, sizeof(stimg));
++   stimg.texture = res;
++   stimg.format = res->format;
++   stimg.internalformat = GL_RGBA;
++   st_bind_egl_image(ctx, t, img, &stimg, false, true);
++   int ok = t->surface_based && t->pt == res;
++   if (dbg)
++      fprintf(stderr, "OSMesa/bergamota: direct attach of surface %u (%ux%u) to texture %u: %s\n", surface_id, dw, dh, name, ok ? "ok" : "st_bind_egl_image did not take the resource");
++   return ok;
++}
++
++/** Finish the GPU work and make it visible to the CPU / display (clean+invalidate the surface alias). */
++GLAPI void GLAPIENTRY
++OSMesaBergamotaDirectSync(uint32_t surface_id)
++{
++   OSMesaContext osmesa = OSMesaGetCurrentContext();
++
++   if (!osmesa || !bergamota_hw_active())
++      return;
++   FLUSH_VERTICES(osmesa->st->ctx, 0, 0);
++   st_finish(osmesa->st);
++   bergamota_hw_surface_sync(surface_id);
++}
++
++/** Writable CPU pixels of a client-memory IOSurface through the kernel alias (abi_minor 2); 0 when unavailable. */
++GLAPI int GLAPIENTRY
++OSMesaBergamotaSurfaceAlias(uint32_t surface_id, void **base, unsigned *bpr, unsigned *w, unsigned *h)
++{
++   return bergamota_hw_surface_alias(surface_id, base, bpr, w, h);
++}
++
++GLAPI void GLAPIENTRY
++OSMesaBergamotaAliasSync(uint32_t surface_id)
++{
++   bergamota_hw_surface_alias_sync(surface_id);
++}
++
++/**
++ * glTexImage2D(NULL) leaves the texture undefined; on iOS the GPU memory behind such a texture is cleared, here the recycled memory still holds
++ * pixels of earlier textures (noisy blocks in Control Center). Zero level 0 of the texture bound to the current unit's GL_TEXTURE_2D.
++ */
++GLAPI void GLAPIENTRY
++OSMesaBergamotaZeroTexture(void)
++{
++   OSMesaContext osmesa = OSMesaGetCurrentContext();
++
++   if (!osmesa || !bergamota_hw_active())
++      return;
++   struct st_context *st = osmesa->st;
++   struct gl_context *ctx = st->ctx;
++   struct gl_texture_object *t = ctx->Texture.Unit[ctx->Texture.CurrentUnit].CurrentTex[TEXTURE_2D_INDEX];
++   if (!t || t->Target != GL_TEXTURE_2D || t->surface_based)
++      return;
++   if (!st_finalize_texture(ctx, st->pipe, t, 0) || !t->pt)
++      return;
++   struct pipe_box box;
++   u_box_2d(0, 0, t->pt->width0, t->pt->height0, &box);
++   if (st->pipe->clear_texture)
++      st->pipe->clear_texture(st->pipe, t->pt, 0, &box, NULL);
++}
++
++/**
++ * Make level 0 of texture `name` of the current context sample the memory of IOSurface `surface_id` directly (read-only GPU import, no copy). `kind`:
++ * 1 A8, 2 L8, 3 L8A8, 4 R8G8B8A8, 5 B8G8R8A8, 6 R16G16B16A16F. Returns 1 when the texture now IS the surface, 0 (nothing changed) when the caller must copy.
++ * The texture must never become a render target or the target of glTexSubImage2D (the shim detaches it on such calls).
++ */
++GLAPI int GLAPIENTRY
++OSMesaBergamotaWrapTexture(GLuint name, uint32_t surface_id, int kind, unsigned w, unsigned h)
++{
++   static const enum pipe_format map[] = { PIPE_FORMAT_NONE, PIPE_FORMAT_A8_UNORM, PIPE_FORMAT_L8_UNORM, PIPE_FORMAT_L8A8_UNORM,
++                                           PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_B8G8R8A8_UNORM, PIPE_FORMAT_R16G16B16A16_FLOAT };
++   OSMesaContext osmesa = OSMesaGetCurrentContext();
++
++   if (!osmesa || !bergamota_hw_active() || kind < 1 || kind > 6)
++      return 0;
++   struct st_context *st = osmesa->st;
++   struct gl_context *ctx = st->ctx;
++   struct gl_texture_object *t = _mesa_lookup_texture(ctx, name);
++   if (!t || t->Target != GL_TEXTURE_2D)
++      return 0;
++   struct pipe_resource *res = bergamota_hw_wrapped_resource(surface_id, map[kind], w, h);
++   if (!res)
++      return 0;
++   struct gl_texture_image *img = _mesa_get_tex_image(ctx, t, GL_TEXTURE_2D, 0);
++   if (!img)
++      return 0;
++   struct st_egl_image stimg;
++   memset(&stimg, 0, sizeof(stimg));
++   stimg.texture = res;
++   stimg.format = res->format;
++   stimg.internalformat = kind == 1 ? GL_ALPHA : kind == 2 ? GL_LUMINANCE : kind == 3 ? GL_LUMINANCE_ALPHA : GL_RGBA;
++   st_bind_egl_image(ctx, t, img, &stimg, false, true);
++   return t->surface_based && t->pt == res;
++}
++
++/** The producer changed a wrapped surface: make its CPU writes visible to the GPU. */
++GLAPI void GLAPIENTRY
++OSMesaBergamotaWrapSync(uint32_t surface_id)
++{
++   bergamota_hw_wrapped_sync(surface_id);
++}
+diff --git a/src/gallium/targets/osmesa/meson.build b/src/gallium/targets/osmesa/meson.build
+index 3c37161..a6b9a2d 100644
+--- a/src/gallium/targets/osmesa/meson.build
++++ b/src/gallium/targets/osmesa/meson.build
+@@ -22,9 +22,16 @@ osmesa_def = custom_target(
+   command : gen_vs_module_defs_normal_command,
+ )
+ 
++osmesa_bergamota_files = []
++osmesa_bergamota_deps = []
++if with_gallium_freedreno and host_machine.system() == 'darwin'
++  osmesa_bergamota_files += ['bergamota_hw.c', 'darwin_hw_drm.c']
++  osmesa_bergamota_deps += [driver_freedreno, idep_xmlconfig, dep_libdrm]
++endif
++
+ libosmesa = shared_library(
+   osmesa_lib_name,
+-  'osmesa_target.c',
++  ['osmesa_target.c', osmesa_bergamota_files],
+   gnu_symbol_visibility : 'hidden',
+   link_args : [ld_args_gc_sections, osmesa_link_args],
+   vs_module_defs : osmesa_def,
+@@ -38,7 +45,7 @@ libosmesa = shared_library(
+     libmesa, libgallium, libws_null, osmesa_link_with,
+   ],
+   dependencies : [
+-    dep_ws2_32, dep_thread, dep_clock, dep_unwind, driver_swrast, idep_mesautil,
++    dep_ws2_32, dep_thread, dep_clock, dep_unwind, driver_swrast, idep_mesautil, osmesa_bergamota_deps,
+   ],
+   name_prefix : host_machine.system() == 'windows' ? '' : [],  # otherwise mingw will create libosmesa.dll
+   soversion : host_machine.system() == 'windows' ? '' : '8',
+diff --git a/src/gallium/targets/osmesa/osmesa_target.c b/src/gallium/targets/osmesa/osmesa_target.c
+index 25985dd..14abc56 100644
+--- a/src/gallium/targets/osmesa/osmesa_target.c
++++ b/src/gallium/targets/osmesa/osmesa_target.c
+@@ -30,6 +30,9 @@
+ struct pipe_screen *
+ osmesa_create_screen(void);
+ 
++/* Bergamota: hardware path (targets/osmesa/bergamota_hw.c) */
++struct pipe_screen *bergamota_hw_create_screen(void) __attribute__((weak));
++
+ 
+ struct pipe_screen *
+ osmesa_create_screen(void)
+@@ -37,6 +40,11 @@ osmesa_create_screen(void)
+    struct sw_winsys *winsys;
+    struct pipe_screen *screen;
+ 
++   /* Bergamota: freedreno on the Adreno 630 when BergamotaAdreno630 is present and BERGAMOTA_GPU is not 0 */
++   screen = bergamota_hw_create_screen ? bergamota_hw_create_screen() : NULL;
++   if (screen)
++      return debug_screen_wrap(screen);
++
+    /* We use a null software winsys since we always just render to ordinary
+     * driver resources.
+     */
+diff --git a/src/util/u_endian.h b/src/util/u_endian.h
+index b01f730..7b94198 100644
+--- a/src/util/u_endian.h
++++ b/src/util/u_endian.h
+@@ -27,7 +27,7 @@
+ #ifndef U_ENDIAN_H
+ #define U_ENDIAN_H
+ 
+-#ifdef HAVE_ENDIAN_H
++#if defined(HAVE_ENDIAN_H) && !defined(__APPLE__)
+ #include <endian.h>
+ 
+ /* glibc */
